@@ -21,8 +21,7 @@ python3 -m venv "$VENV"
 source "$VENV/bin/activate"
 python3 -c "import setuptools" || python3 -m pip install setuptools
 python3 -c "import asyncore" || python3 -m pip install pyasyncore
-python3 setup.py build
-python3 setup.py install
+pip install .
 ```
 Or you can run install.sh provided in this repository.
 
@@ -54,7 +53,9 @@ If you have one of these, you should ask FR24 to fix this.
 
 ## License
 
-Copyright 2015, [Oliver Jowett](mailto:oliver@mutability.co.uk).
+Original work copyright 2015, [Oliver Jowett](mailto:oliver@mutability.co.uk).
+
+Fork maintained by [wiedehopf (Matthias Wirth)](https://github.com/wiedehopf), copyright 2019-2025.
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
