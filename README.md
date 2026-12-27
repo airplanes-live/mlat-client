@@ -20,7 +20,6 @@ rm -rf "$VENV"
 python3 -m venv "$VENV"
 source "$VENV/bin/activate"
 python3 -c "import setuptools" || python3 -m pip install setuptools
-python3 -c "import asyncore" || python3 -m pip install pyasyncore
 pip install .
 ```
 Or you can run install.sh provided in this repository.

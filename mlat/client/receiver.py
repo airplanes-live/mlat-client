@@ -20,9 +20,6 @@
 Handles receiving Mode S messages from receivers using various formats.
 """
 
-import socket
-import errno
-
 import _modes
 import mlat.profile
 from mlat.client.stats import global_stats
@@ -136,6 +133,12 @@ class ReceiverConnection(ReconnectingConnection):
     def lost_connection(self):
         self.coordinator.input_disconnected()
 
+    def peer_closed(self):
+        self.close()
+
+    def events_handled(self):
+        self.coordinator.flush_server()
+
     def heartbeat(self, now):
         ReconnectingConnection.heartbeat(self, now)
 
@@ -172,18 +175,7 @@ class ReceiverConnection(ReconnectingConnection):
             self.send_settings_message()
 
     @mlat.profile.trackcpu
-    def handle_read(self):
-        try:
-            moredata = self.recv(16384)
-        except socket.error as e:
-            if e.errno == errno.EAGAIN:
-                return
-            raise
-
-        if not moredata:
-            self.close()
-            return
-
+    def data_received(self, moredata):
         global_stats.receiver_rx_bytes += len(moredata)
 
         if self.residual:

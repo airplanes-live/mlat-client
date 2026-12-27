@@ -16,57 +16,58 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import sys
-import asyncore
+import asyncio
 import socket
 import time
 import math
-import errno
 
-from mlat.client.net import LoggingMixin
+from mlat.client.net import start_connect, wait_connected
 from mlat.client.util import log, monotonic_time
 from mlat.client.synthetic_es import make_altitude_only_frame, \
     make_position_frame_pair, make_velocity_frame, DF18, DF18ANON, DF18TRACK
 
 
-class OutputListener(LoggingMixin, asyncore.dispatcher):
+class OutputListener:
     def __init__(self, port, connection_factory):
-        asyncore.dispatcher.__init__(self)
         self.port = port
+        self.loop = None
+        self.server = None
 
         self.a_type = socket.SOCK_STREAM
         try:
             # bind to V6 so we can accept both V4 and V6
-            # (asyncore makes it a hassle to bind to more than
-            # one address here)
             self.a_family = socket.AF_INET6
-            self.create_socket(self.a_family, self.a_type)
+            self.socket = socket.socket(self.a_family, self.a_type)
         except socket.error:
             # maybe no v6 support?
             self.a_family = socket.AF_INET
-            self.create_socket(self.a_family, self.a_type)
+            self.socket = socket.socket(self.a_family, self.a_type)
 
         try:
-            self.set_reuse_addr()
-            self.bind(('', port))
-            self.listen(5)
+            self.socket.setblocking(False)
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            except socket.error:
+                pass
+            self.socket.bind(('', port))
+            self.socket.listen(5)
         except Exception:
-            self.close()
+            self.socket.close()
             raise
 
         self.output_channels = set()
         self.connection_factory = connection_factory
         log('Listening for {0} on port {1}', connection_factory.describe(), port)
 
-    def handle_accept(self):
-        accepted = self.accept()
-        if not accepted:
-            return
+    async def start(self, loop):
+        self.loop = loop
+        self.server = await loop.create_server(lambda: self.connection_factory(self, None),
+                                               sock=self.socket,
+                                               backlog=5)
 
-        new_socket, address = accepted
-        log('Accepted {0} from {1}:{2}', self.connection_factory.describe(), address[0], address[1])
-
-        self.output_channels.add(self.connection_factory(self, new_socket, self.a_type, self.a_family, address))
+    def connection_established(self, child):
+        log('Accepted {0} from {1}:{2}', self.connection_factory.describe(), child.addr[0], child.addr[1])
+        self.output_channels.add(child)
 
     def send_position(self, timestamp, addr, lat, lon, alt, nsvel, ewvel, vrate,
                       callsign, squawk, error_est, nstations, anon, modeac):
@@ -81,7 +82,9 @@ class OutputListener(LoggingMixin, asyncore.dispatcher):
     def disconnect(self, reason=None):
         for channel in list(self.output_channels):
             channel.close()
-        self.close()
+        if self.server is not None:
+            self.server.close()
+        self.socket.close()
 
     def connection_lost(self, child):
         self.output_channels.discard(child)
@@ -94,6 +97,9 @@ class OutputConnector:
         self.addr = addr
         self.connection_factory = connection_factory
 
+        self.loop = None
+        self.connect_task = None
+        self.connect_sock = None
         self.output_channel = None
         self.next_reconnect = monotonic_time()
         self.addrlist = []
@@ -107,6 +113,9 @@ class OutputConnector:
             *args,
             what=self.describe(), host=self.addr[0], port=self.addr[1],
             **kwargs)
+
+    async def start(self, loop):
+        self.loop = loop
 
     def reconnect(self):
         if len(self.addrlist) == 0:
@@ -126,8 +135,43 @@ class OutputConnector:
         a_family, a_type, a_proto, a_canonname, a_sockaddr = self.addrlist[0]
         del self.addrlist[0]
 
-        self.output_channel = self.connection_factory(self, None, a_family, a_type, a_sockaddr)
-        self.output_channel.connect_now()
+        self.output_channel = self.connection_factory(self, a_sockaddr)
+        try:
+            sock = start_connect(a_family, a_type, a_sockaddr)
+        except socket.error as e:
+            self.output_channel.log('{ex!s}', ex=e)
+            self.output_channel.close()
+            return
+
+        self.connect_sock = sock
+        self.connect_task = self.loop.create_task(self.connect(self.output_channel, sock))
+
+    async def connect(self, channel, sock):
+        try:
+            await wait_connected(self.loop, sock)
+
+            self.connect_sock = None
+            await self.loop.create_connection(lambda: channel, sock=sock)
+            self.connect_task = None
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self.abandon_connect()
+            channel.log('{ex!s}', ex=e)
+            channel.close()
+
+    def abandon_connect(self):
+        task, self.connect_task = self.connect_task, None
+        if task is not None:
+            task.cancel()
+
+        sock, self.connect_sock = self.connect_sock, None
+        if sock is not None:
+            self.loop.remove_writer(sock.fileno())
+            sock.close()
+
+    def connection_established(self, child):
+        child.log('connection established')
 
     def send_position(self, timestamp, addr, lat, lon, alt, nsvel, ewvel, vrate,
                       callsign, squawk, error_est, nstations, anon, modeac):
@@ -142,6 +186,7 @@ class OutputConnector:
             self.reconnect()
 
     def disconnect(self, reason=None):
+        self.abandon_connect()
         if self.output_channel:
             self.output_channel.close()
 
@@ -168,14 +213,15 @@ def csv_quote(s):
         return '"' + s.replace('"', '""') + '"'
 
 
-class BasicConnection(LoggingMixin, asyncore.dispatcher):
-    def __init__(self, listener, socket, s_family, s_type, addr):
-        super().__init__(sock=socket)
+class BasicConnection(asyncio.Protocol):
+    def __init__(self, listener, addr):
         self.listener = listener
-        self.s_family = s_family
-        self.s_type = s_type
         self.addr = addr
+        self.transport = None
+        self.connected = False
+        self.closed = False
         self.writebuf = bytearray()
+        self.write_scheduled = False
 
     @staticmethod
     def describe():
@@ -184,72 +230,65 @@ class BasicConnection(LoggingMixin, asyncore.dispatcher):
     def log(self, fmt, *args, **kwargs):
         log('{what} with {addr[0]}:{addr[1]}: ' + fmt, *args, what=self.describe(), addr=self.addr, **kwargs)
 
-    def readable(self):
-        return True
+    def connection_made(self, transport):
+        if self.closed:
+            transport.abort()
+            return
 
-    def handle_connect(self):
-        self.log('connection established')
+        self.transport = transport
+        self.connected = True
+        if self.addr is None:
+            self.addr = transport.get_extra_info('peername')
+        self.listener.connection_established(self)
+        self.schedule_write()
 
-    def handle_read(self):
-        try:
-            self.recv(1024)  # discarded
-        except socket.error as e:
-            self.log('{ex!s}', ex=e)
-            self.close()
+    def data_received(self, data):
+        pass  # discarded
 
-    def writable(self):
-        return self.connecting or self.writebuf
+    def eof_received(self):
+        self.connection_lost(None)
 
-    def handle_write(self):
-        try:
-            sent = super().send(self.writebuf)
-            del self.writebuf[0:sent]
-        except socket.error as e:
-            if e.errno == errno.EAGAIN:
-                return
-            self.log('{ex!s}', ex=e)
-            self.close()
+    def connection_lost(self, exc):
+        if self.closed:
+            return
 
-    def handle_close(self):
-        if self.connected:
+        if exc is None or isinstance(exc, ConnectionError):
             self.log('connection lost')
+        else:
+            self.log('{ex!s}', ex=exc)
         self.close()
 
     def close(self):
-        try:
-            super().close()
-        except AttributeError:
-            # blarg, try to eat asyncore bugs
-            pass
+        self.closed = True
+        self.connected = False
+        if self.transport is not None:
+            self.transport.abort()
+            self.transport = None
 
         self.listener.connection_lost(self)
 
-    def handle_error(self):
-        t, v, tb = sys.exc_info()
-        self.log('{ex!s}', ex=v)
-        self.handle_close()
+    def schedule_write(self):
+        if self.transport is not None and self.writebuf and not self.write_scheduled:
+            self.write_scheduled = True
+            self.listener.loop.call_soon(self.write)
 
-    def connect_now(self):
-        if self.socket:
-            return
-
-        try:
-            self.create_socket(self.s_family, self.s_type)
-            self.connect(self.addr)
-        except socket.error as e:
-            self.log('{ex!s}', ex=e)
-            self.close()
+    def write(self):
+        self.write_scheduled = False
+        if self.transport is not None and self.writebuf:
+            data, self.writebuf = self.writebuf, bytearray()
+            self.transport.write(data)
 
     def send(self, data):
         self.writebuf.extend(data)
+        self.schedule_write()
 
 
 class BasestationConnection(BasicConnection):
     heartbeat_interval = 30.0
     template = 'MSG,3,1,1,{addrtype}{addr:06X},1,{rcv_date},{rcv_time},{now_date},{now_time},{callsign},{altitude},{speed},{heading},{lat},{lon},{vrate},{squawk},{fs},{emerg},{ident},{aog}'  # noqa
 
-    def __init__(self, listener, socket, s_family, s_type, addr):
-        super().__init__(listener, socket, s_family, s_type, addr)
+    def __init__(self, listener, addr):
+        super().__init__(listener, addr)
         self.next_heartbeat = monotonic_time() + self.heartbeat_interval
 
     @staticmethod
@@ -259,10 +298,7 @@ class BasestationConnection(BasicConnection):
     def heartbeat(self, now):
         if now > self.next_heartbeat:
             self.next_heartbeat = now + self.heartbeat_interval
-            try:
-                self.send('\n'.encode('ascii'))
-            except socket.error:
-                self.handle_error()
+            self.send('\n'.encode('ascii'))
 
     def send_position(self, timestamp, addr, lat, lon, alt, nsvel, ewvel, vrate,
                       callsign, squawk, error_est, nstations, anon, modeac):
@@ -329,8 +365,8 @@ class BeastConnection(BasicConnection):
     def describe():
         return 'Beast-format results connection'
 
-    def __init__(self, listener, socket, s_family, s_type, addr):
-        super().__init__(listener, socket, s_family, s_type, addr)
+    def __init__(self, listener, addr):
+        super().__init__(listener, addr)
         self.writebuf = bytearray()
         self.last_write = monotonic_time()
 
@@ -358,6 +394,7 @@ class BeastConnection(BasicConnection):
                     self.writebuf.append(b)
                 self.writebuf.append(b)
 
+        self.schedule_write()
         self.last_write = monotonic_time()
 
     def send_position(self, timestamp, addr, lat, lon, alt, nsvel, ewvel, vrate,

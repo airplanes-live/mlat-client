@@ -20,7 +20,7 @@
 Core of the client: track aircraft and send data to the server as needed.
 """
 
-import asyncore
+import asyncio
 import time
 
 import _modes
@@ -92,6 +92,7 @@ class Coordinator:
         self.last_jump_message = 0
 
         self.server_send = 1
+        self.next_server_send = 0
 
         receiver.coordinator = self
         server.coordinator = self
@@ -104,31 +105,53 @@ class Coordinator:
         self.run_until(lambda: False)
 
     def run_until(self, termination_condition):
+        loop = asyncio.SelectorEventLoop()
         try:
-            next_heartbeat = monotonic_time() + 0.5
-            next_server_send = monotonic_time()
-            while not termination_condition():
-                # maybe there are no active sockets and
-                # we're just waiting on a timeout
-                if asyncore.socket_map:
-                    asyncore.loop(timeout=0.1, count=5)
-                else:
-                    time.sleep(0.5)
-
-                now = monotonic_time()
-                if now >= next_heartbeat:
-                    next_heartbeat = now + 0.5
-                    self.heartbeat(now)
-
-                if now >= next_server_send:
-                    self.server_send = 1
-                    next_server_send = now + 0.25
-
+            loop.run_until_complete(self.run(loop, termination_condition))
         finally:
-            self.receiver.disconnect('Client shutting down')
-            self.server.disconnect('Client shutting down')
-            for o in self.outputs:
-                o.disconnect('Client shutting down')
+            try:
+                self.receiver.disconnect('Client shutting down')
+                self.server.disconnect('Client shutting down')
+                for o in self.outputs:
+                    o.disconnect('Client shutting down')
+
+                try:
+                    pending = asyncio.all_tasks(loop)
+                except AttributeError:
+                    pending = asyncio.Task.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(asyncio.sleep(0))
+            finally:
+                loop.close()
+
+    async def run(self, loop, termination_condition):
+        for o in self.outputs:
+            await o.start(loop)
+        await self.receiver.start(loop)
+        await self.server.start(loop)
+
+        next_heartbeat = monotonic_time() + 0.5
+        self.next_server_send = monotonic_time()
+        while not termination_condition():
+            await asyncio.sleep(0.1)
+
+            now = monotonic_time()
+            if now >= next_heartbeat:
+                next_heartbeat = now + 0.5
+                self.heartbeat(now)
+
+            self.flush_server()
+
+    def flush_server(self):
+        now = monotonic_time()
+        if now >= self.next_server_send:
+            self.server_send = 1
+            self.next_server_send = now + 0.25
+
+        self.server.flush()
 
     def heartbeat(self, now):
         self.receiver.heartbeat(now)

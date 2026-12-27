@@ -25,7 +25,6 @@ import time
 import struct
 import zlib
 import socket
-import errno
 import json
 import os
 import traceback
@@ -211,12 +210,14 @@ class JsonServerConnection(mlat.client.net.ReconnectingConnection):
 
         self.reset_connection()
 
-    def start(self):
+    async def start(self, loop):
+        await super().start(loop)
         self.reconnect()
 
     def reset_connection(self):
         self.readbuf = bytearray()
         self.writebuf = bytearray()
+        self.unsent = 0
         self.linebuf = []
         self.fill_writebuf = None
         self.handle_server_line = None
@@ -230,12 +231,24 @@ class JsonServerConnection(mlat.client.net.ReconnectingConnection):
     def lost_connection(self):
         self.coordinator.server_disconnected()
 
-    def readable(self):
-        return self.handle_server_line is not None
+    def flush(self):
+        unsent = self.unsent_bytes()
+        if unsent > 0:
+            ready = unsent < self.unsent
+        else:
+            ready = self.writebuf or (self.fill_writebuf and self.linebuf and self.coordinator.server_send)
 
-    def writable(self):
-        return self.connecting or self.writebuf or (self.fill_writebuf and self.linebuf and self.coordinator.server_send)
+        if ready:
+            try:
+                self.handle_write()
+            except Exception:
+                self.handle_error()
 
+    def events_handled(self):
+        self.coordinator.flush_server()
+
+    def write_ready(self):
+        self.handle_write()
 
     @mlat.profile.trackcpu
     def handle_write(self):
@@ -243,12 +256,15 @@ class JsonServerConnection(mlat.client.net.ReconnectingConnection):
         if self.fill_writebuf:
             self.fill_writebuf()
 
-        if self.writebuf:
-            sent = self.send(self.writebuf)
-            del self.writebuf[:sent]
-            global_stats.server_tx_bytes += sent
-            if len(self.writebuf) > 65536:
-                raise IOError('Server write buffer overflow (too much unsent data)')
+        data, self.writebuf = self.writebuf, bytearray()
+        if data:
+            self.send(data)
+
+        unsent = self.unsent_bytes()
+        global_stats.server_tx_bytes += self.unsent + len(data) - unsent
+        self.unsent = unsent
+        if unsent > 65536:
+            raise IOError('Server write buffer overflow (too much unsent data)')
 
     def fill_uncompressed(self):
         if not self.linebuf:
@@ -395,22 +411,7 @@ class JsonServerConnection(mlat.client.net.ReconnectingConnection):
             self.server_heartbeat_at = now + self.heartbeat_interval
             self._send_json({'heartbeat': {'client_time': round(time.time(), 3)}})
 
-    def handle_read(self):
-        try:
-            moredata = self.recv(16384)
-        except socket.error as e:
-            if e.errno == errno.EAGAIN:
-                return
-            raise
-
-        if self.state == 'disconnected':
-            return
-
-        if not moredata:
-            log("handle_read: moredata is falsy, closing connection")
-            self.close()
-            return
-
+    def data_received(self, moredata):
         self.last_data_received = monotonic_time()
         self.readbuf += moredata
         global_stats.server_rx_bytes += len(moredata)

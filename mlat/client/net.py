@@ -17,41 +17,89 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 """
-Common networking bits, based on asyncore
+Common networking bits, based on asyncio
 """
 
+import os
 import sys
+import errno
 import socket
-import asyncore
+import asyncio
 from mlat.client.util import log, log_exc, monotonic_time
 
 import random
 random.seed()
 
-__all__ = ('LoggingMixin', 'ReconnectingConnection')
+__all__ = ('ReconnectingConnection', 'start_connect', 'wait_connected')
 
 
-class LoggingMixin:
-    """A mixin that redirects asyncore's logging to the client's
-    global logging."""
+def start_connect(family, type, address):
+    sock = socket.socket(family, type)
+    try:
+        sock.setblocking(False)
+        sock.connect(address)
+    except BlockingIOError:
+        pass
+    except OSError as e:
+        sock.close()
+        raise OSError(e.errno, errno.errorcode.get(e.errno, e.strerror))
+    except Exception:
+        sock.close()
+        raise
 
-    def log(self, message):
-        log('{0}', message)
-
-    def log_info(self, message, type='info'):
-        log('{0}: {1}', message, type)
+    return sock
 
 
-class ReconnectingConnection(LoggingMixin, asyncore.dispatcher):
+def _wake(waiter):
+    if not waiter.done():
+        waiter.set_result(None)
+
+
+async def wait_connected(loop, sock):
+    waiter = loop.create_future()
+    fd = sock.fileno()
+    loop.add_writer(fd, _wake, waiter)
+    try:
+        await waiter
+    finally:
+        loop.remove_writer(fd)
+
+    err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+    if err != 0:
+        raise OSError(err, os.strerror(err))
+
+
+class _Channel(asyncio.Protocol):
+    def __init__(self, owner):
+        self.owner = owner
+        self.transport = None
+
+    def connection_made(self, transport):
+        self.transport = transport
+        self.owner._channel_connected(self)
+
+    def data_received(self, data):
+        self.owner._channel_data(self, data)
+
+    def eof_received(self):
+        self.owner._channel_lost(self, None)
+
+    def resume_writing(self):
+        self.owner.loop.call_soon(self.owner._channel_writable, self)
+
+    def connection_lost(self, exc):
+        self.owner._channel_lost(self, exc)
+
+
+class ReconnectingConnection:
     """
-    An asyncore connection that maintains a TCP connection to a particular
-    host/port, reconnecting on connection loss.
+    Maintains a TCP connection to a particular host/port, reconnecting on
+    connection loss.
     """
 
     reconnect_interval = 10.0
 
     def __init__(self, host, port):
-        asyncore.dispatcher.__init__(self)
         self.host = host
         self.port = port
         self.addrlist = []
@@ -59,10 +107,18 @@ class ReconnectingConnection(LoggingMixin, asyncore.dispatcher):
         self.reconnect_at = None
         self.last_try = 0
 
+        self.loop = None
+        self.channel = None
+        self._connect_task = None
+        self._connect_sock = None
+
         self.failures = 0
         self._suppress_errors = 0
         self.suppress_until = 0
         self.motdShown = 0
+
+    async def start(self, loop):
+        self.loop = loop
 
     @property
     def suppress_errors(self):
@@ -88,6 +144,20 @@ class ReconnectingConnection(LoggingMixin, asyncore.dispatcher):
         self.reconnect_at = None
         self.reconnect()
 
+    def _teardown(self):
+        task, self._connect_task = self._connect_task, None
+        if task is not None:
+            task.cancel()
+
+        sock, self._connect_sock = self._connect_sock, None
+        if sock is not None:
+            self.loop.remove_writer(sock.fileno())
+            sock.close()
+
+        channel, self.channel = self.channel, None
+        if channel is not None and channel.transport is not None:
+            channel.transport.abort()
+
     def close(self, manual_close=False):
         mono = monotonic_time()
         if mono - self.last_try < 5 * 60:
@@ -98,11 +168,7 @@ class ReconnectingConnection(LoggingMixin, asyncore.dispatcher):
         if self.failures == 3:
             self.set_error_suppression()
 
-        try:
-            asyncore.dispatcher.close(self)
-        except AttributeError:
-            # blarg, try to eat asyncore bugs
-            pass
+        self._teardown()
 
         if self.state != 'disconnected':
             if not manual_close and not self.suppress_errors:
@@ -121,8 +187,14 @@ class ReconnectingConnection(LoggingMixin, asyncore.dispatcher):
                 log('Disconnecting from {host}:{port}: {reason}', host=self.host, port=self.port, reason=reason)
             self.close(True)
 
-    def writable(self):
-        return self.connecting
+    def send(self, data):
+        if self.channel is not None and self.channel.transport is not None:
+            self.channel.transport.write(data)
+
+    def unsent_bytes(self):
+        if self.channel is not None and self.channel.transport is not None:
+            return self.channel.transport.get_write_buffer_size()
+        return 0
 
     def schedule_reconnect(self):
         if self.reconnect_at is None:
@@ -130,13 +202,8 @@ class ReconnectingConnection(LoggingMixin, asyncore.dispatcher):
             other_addresses = 0
 
             if len(self.addrlist) > 0:
-                # we still have more addresses to try
-                # nb: asyncore breaks in odd ways if you try
-                # to reconnect immediately at this point
-                # (pending events for the old socket go to
-                # the new socket) so do it in 0.5s time
-                # so the caller can clean up the old
-                # socket and discard the events.
+                # we still have more addresses to try,
+                # do that soon
                 interval = 0.5
                 other_addresses = 1
             else:
@@ -159,6 +226,8 @@ class ReconnectingConnection(LoggingMixin, asyncore.dispatcher):
         if self.state != 'disconnected':
             self.disconnect('About to reconnect')
 
+        self._teardown()
+
         mono = monotonic_time()
 
         self.last_try = mono
@@ -180,26 +249,79 @@ class ReconnectingConnection(LoggingMixin, asyncore.dispatcher):
             a_family, a_type, a_proto, a_canonname, a_sockaddr = self.addrlist[0]
             del self.addrlist[0]
 
-            self.create_socket(a_family, a_type)
-            self.connect(a_sockaddr)
+            sock = start_connect(a_family, a_type, a_sockaddr)
         except socket.error as e:
             if not self.suppress_errors:
                 log('Connection to {host}:{port} failed: {ex!s}', host=self.host, port=self.port, ex=e)
             self.close()
+            return
 
-    def handle_connect(self):
+        self._connect_sock = sock
+        self._connect_task = self.loop.create_task(self._connect(sock))
+
+    async def _connect(self, sock):
+        try:
+            await wait_connected(self.loop, sock)
+
+            channel = self.channel = _Channel(self)
+            self._connect_sock = None
+            await self.loop.create_connection(lambda: channel, sock=sock)
+            self._connect_task = None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._connect_task = None
+            self.handle_error()
+
+    def _channel_connected(self, channel):
+        if channel is not self.channel:
+            channel.transport.abort()
+            return
+
+        channel.transport.set_write_buffer_limits(high=0)
+
         self.state = 'connected'
         self.addrlist = []  # connect was OK, re-resolve next time
-        self.start_connection()
+        try:
+            self.start_connection()
+        except Exception:
+            self.handle_error()
+        self.events_handled()
 
-    def handle_read(self):
-        pass
+    def _channel_data(self, channel, data):
+        if channel is not self.channel:
+            return
 
-    def handle_write(self):
-        pass
+        try:
+            self.data_received(data)
+        except Exception:
+            self.handle_error()
+        self.events_handled()
 
-    def handle_close(self):
-        self.close()
+    def _channel_writable(self, channel):
+        if channel is not self.channel:
+            return
+
+        try:
+            self.write_ready()
+        except Exception:
+            self.handle_error()
+
+    def _channel_lost(self, channel, exc):
+        if channel is not self.channel:
+            return
+
+        if exc is None or isinstance(exc, ConnectionError):
+            self.close()
+            self.peer_closed()
+        else:
+            if not self.suppress_errors:
+                log('Connection to {host}:{port} lost: {ex!s}',
+                    host=self.host,
+                    port=self.port,
+                    ex=exc)
+            self.close()
+        self.events_handled()
 
     def handle_error(self):
         t, v, tb = sys.exc_info()
@@ -214,12 +336,24 @@ class ReconnectingConnection(LoggingMixin, asyncore.dispatcher):
                     host=self.host,
                     port=self.port)
 
-        self.handle_close()
+        self.close()
 
     def reset_connection(self):
         pass
 
     def start_connection(self):
+        pass
+
+    def data_received(self, data):
+        pass
+
+    def write_ready(self):
+        pass
+
+    def peer_closed(self):
+        pass
+
+    def events_handled(self):
         pass
 
     def lost_connection(self):

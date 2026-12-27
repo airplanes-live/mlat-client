@@ -164,7 +164,6 @@ location pin from the coverage maps.""",
                               allow_anon=args.allow_anon_results, allow_modeac=args.allow_modeac_results,
                               stats_interval=float(args.stats_interval))
 
-    server.start()
     coordinator.run_forever()
 
 
